@@ -1,0 +1,251 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  Velox-CRM  —  docker-compose.yml
+#
+#  Services
+#  ────────
+#  postgres   PostgreSQL 16 database (auto-runs migrations on first boot)
+#  backend    Express API          → http://localhost:5001
+#  seed       One-shot seed runner (creates super-admin, then exits)
+#             — behind the "seed" profile; NOT started by `docker compose up`
+#  migrate    One-shot migration runner (safe for existing DB volumes)
+#             — behind the "migrate" profile; run on demand
+#  frontend   React SPA via nginx  → http://localhost:3001
+#
+#  Quick start
+#  ───────────
+#  1. Copy .env.example → .env and fill in DB_PASSWORD, JWT_SECRET and
+#     SUPER_ADMIN_PASSWORD (no secret has a default in this file)
+#  2. docker compose up --build               # postgres + backend + frontend
+#  3. docker compose run --rm seed            # creates the super-admin (once)
+#  4. Open http://localhost:3001
+#     Login: admin@crm.com / the SUPER_ADMIN_PASSWORD you chose
+#
+#  Optional, on demand:
+#    docker compose run --rm seed             # re-run seed (idempotent)
+#    docker compose run --rm migrate          # apply new migrations to an existing DB
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── PostgreSQL ─────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: velox_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       crm_db
+      POSTGRES_USER:     postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    volumes:
+      # Persist data across restarts
+      - postgres_data:/var/lib/postgresql/data
+      # Auto-run the schema migration on first boot
+      - ./backend/database/migrations/001_create_users_table.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./backend/database/migrations/002_expand_user_roles.sql:/docker-entrypoint-initdb.d/02_roles.sql:ro
+      - ./backend/database/migrations/003_create_customers_table.sql:/docker-entrypoint-initdb.d/03_customers.sql:ro
+      - ./backend/database/migrations/004_migrate_customers_legacy_to_personal.sql:/docker-entrypoint-initdb.d/04_customers_personal.sql:ro
+      - ./backend/database/migrations/005_create_services_table.sql:/docker-entrypoint-initdb.d/05_services.sql:ro
+      - ./backend/database/migrations/006_create_customer_services_table.sql:/docker-entrypoint-initdb.d/06_customer_services.sql:ro
+      - ./backend/database/migrations/007_drop_services_code_check.sql:/docker-entrypoint-initdb.d/07_drop_services_check.sql:ro
+      - ./backend/database/migrations/008_unique_customer_email.sql:/docker-entrypoint-initdb.d/08_unique_customer_email.sql:ro
+      - ./backend/database/migrations/009_approval_workflow.sql:/docker-entrypoint-initdb.d/09_approval_workflow.sql:ro
+      - ./backend/database/migrations/010_approval_subject_role_snapshot.sql:/docker-entrypoint-initdb.d/10_approval_role_snapshot.sql:ro
+      - ./backend/database/migrations/011_document_verification.sql:/docker-entrypoint-initdb.d/11_document_verification.sql:ro
+      - ./backend/database/migrations/012_form_builder.sql:/docker-entrypoint-initdb.d/12_form_builder.sql:ro
+      - ./backend/database/migrations/013_form_notifications.sql:/docker-entrypoint-initdb.d/13_form_notifications.sql:ro
+      - ./backend/database/migrations/014_custom_document_label.sql:/docker-entrypoint-initdb.d/14_custom_document_label.sql:ro
+      - ./backend/database/migrations/015_form_theme_templates.sql:/docker-entrypoint-initdb.d/15_form_theme_templates.sql:ro
+      - ./backend/database/migrations/016_seed_form_templates.sql:/docker-entrypoint-initdb.d/16_seed_form_templates.sql:ro
+      - ./backend/database/migrations/017_theme_input_colors.sql:/docker-entrypoint-initdb.d/17_theme_input_colors.sql:ro
+      - ./backend/database/migrations/018_webhook_deliveries.sql:/docker-entrypoint-initdb.d/18_webhook_deliveries.sql:ro
+      - ./backend/database/migrations/019_password_reset_otp.sql:/docker-entrypoint-initdb.d/19_password_reset_otp.sql:ro
+      - ./backend/database/migrations/020_support_role.sql:/docker-entrypoint-initdb.d/20_support_role.sql:ro
+      - ./backend/database/migrations/022_staff_onboarding.sql:/docker-entrypoint-initdb.d/22_staff_onboarding.sql:ro
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d crm_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # ── Backend (Express API) ───────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: velox_backend
+    restart: unless-stopped
+    environment:
+      PORT:             5001
+      NODE_ENV:         production
+      # Database — uses the postgres service name as the host
+      DB_HOST:          postgres
+      DB_SSL:          "false"   # the compose postgres has no SSL
+      DB_PORT:          5432
+      DB_NAME:          crm_db
+      DB_USER:          postgres
+      DB_PASSWORD:      ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      # JWT — required, from .env. Production refuses to start with a short or placeholder
+      # secret (see src/config/validateEnv.js).
+      JWT_SECRET:       ${JWT_SECRET:?Set JWT_SECRET in .env (openssl rand -hex 32)}
+      JWT_EXPIRES_IN:   7d
+      # The auth cookie is httpOnly. In production the backend marks it Secure (HTTPS only) by
+      # default; this local stack is plain http://localhost, so it is switched off here. Set
+      # COOKIE_SECURE=true (or remove this line) when serving the stack behind HTTPS.
+      COOKIE_SECURE:    ${COOKIE_SECURE:-false}
+      # Allow requests from the frontend container
+      ALLOWED_ORIGINS:  http://localhost:3001
+      # Proxy hops in front of the API (rate limits key on the client address). This stack
+      # publishes the backend port directly, so 0; set 1 behind a load balancer.
+      TRUST_PROXY:      ${TRUST_PROXY:-0}
+      # Velox eSIM API (separate stack). Use host.docker.internal when Velox runs on the host.
+      VELOX_API_URL:    ${VELOX_API_URL:-http://host.docker.internal:5000}
+      VELOX_API_KEY:    ${VELOX_API_KEY:-}
+      # VeloxVerse admin proxy — runs on the host, so use host.docker.internal
+      VELOXVERSE_API_URL: ${VELOXVERSE_API_URL:-http://host.docker.internal:5005/api/v1}
+      # Which VeloxVerse account each CRM admin acts as (crm@x.com:vv@y.com pairs), and the
+      # optional issuer / audience on the bridge token — see backend/node-crm/.env.example.
+      VELOXVERSE_BRIDGE_EMAIL_MAP: ${VELOXVERSE_BRIDGE_EMAIL_MAP:-}
+      VELOXVERSE_BRIDGE_ISSUER:    ${VELOXVERSE_BRIDGE_ISSUER:-}
+      VELOXVERSE_BRIDGE_AUDIENCE:  ${VELOXVERSE_BRIDGE_AUDIENCE:-}
+      # Document storage — leave S3_BUCKET empty for local-disk fallback (development only:
+      # the container's disk does not survive a rebuild). Verify with:
+      #   docker compose exec backend npm run storage:check
+      S3_BUCKET:        ${S3_BUCKET:-}
+      # Without S3, production refuses new uploads unless this is true; here /app/uploads is
+      # the persistent uploads_data volume below, so local-disk storage is safe.
+      ALLOW_LOCAL_STORAGE: ${ALLOW_LOCAL_STORAGE:-true}
+      AWS_REGION:       ${AWS_REGION:-us-east-1}
+      S3_PREFIX:        ${S3_PREFIX:-}
+      S3_SIGNED_URL_TTL: ${S3_SIGNED_URL_TTL:-300}
+      S3_ENDPOINT:      ${S3_ENDPOINT:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-}
+      AWS_ACCESS_KEY_ID:     ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      # Email (notifications) — leave SMTP_HOST empty to log instead of send.
+      SMTP_HOST:        ${SMTP_HOST:-}
+      SMTP_PORT:        ${SMTP_PORT:-587}
+      SMTP_SECURE:      ${SMTP_SECURE:-false}
+      SMTP_USER:        ${SMTP_USER:-}
+      SMTP_PASS:        ${SMTP_PASS:-}
+      MAIL_FROM:        ${MAIL_FROM:-}   # empty = send as the mail account
+      # Gmail account + app-password for form notifications (set in .env; empty = no email)
+      MAIL_USER:        ${MAIL_USER:-}
+      MAIL_APP_PASSWORD: ${MAIL_APP_PASSWORD:-}
+      # Verification expiry sweep (in-process daily scheduler).
+      EXPIRY_CRON_DISABLED: ${EXPIRY_CRON_DISABLED:-false}
+      EXPIRY_CRON_SCHEDULE: ${EXPIRY_CRON_SCHEDULE:-0 2 * * *}
+      EXPIRY_PURGE_FILES:   ${EXPIRY_PURGE_FILES:-false}
+    volumes:
+      # Local-disk document storage (used when S3_BUCKET is empty) — on a named volume so test
+      # uploads survive `docker compose up --build`. Production uses S3 instead.
+      - uploads_data:/app/uploads
+    ports:
+      - "5001:5001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── Seed (one-shot, on demand) ──────────────────────────────
+  # Creates the super-admin account if it does not already exist.
+  # Hidden behind the "seed" profile so `docker compose up` doesn't pay the
+  # ~5s startup overhead on every restart. Run it explicitly:
+  #   docker compose run --rm seed
+  seed:
+    profiles: ["seed"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: velox_seed
+    environment:
+      DB_HOST:     postgres
+      DB_SSL:     "false"   # the compose postgres has no SSL
+      DB_PORT:     5432
+      DB_NAME:     crm_db
+      DB_USER:     postgres
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      # The super-admin password comes from here — it is never stored in the repo.
+      SUPER_ADMIN_PASSWORD:       ${SUPER_ADMIN_PASSWORD:-}
+      SUPER_ADMIN_RESET_PASSWORD: ${SUPER_ADMIN_RESET_PASSWORD:-false}
+    command: ["node", "database/seeds/superAdminSeed.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # ── Migrate (one-shot, on demand) ───────────────────────────
+  # Use this to apply migrations to an existing DB volume:
+  #   docker compose run --rm migrate
+  migrate:
+    profiles: ["migrate"]
+    image: postgres:16-alpine
+    container_name: velox_migrate
+    environment:
+      PGPASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    volumes:
+      - ./backend/database/migrations:/migrations:ro
+    command:
+      [
+        "sh",
+        "-c",
+        "psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/001_create_users_table.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/002_expand_user_roles.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/003_create_customers_table.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/004_migrate_customers_legacy_to_personal.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/005_create_services_table.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/006_create_customer_services_table.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/007_drop_services_code_check.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/008_unique_customer_email.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/009_approval_workflow.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/010_approval_subject_role_snapshot.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/011_document_verification.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/012_form_builder.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/013_form_notifications.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/014_custom_document_label.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/015_form_theme_templates.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/016_seed_form_templates.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/017_theme_input_colors.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/018_webhook_deliveries.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/019_password_reset_otp.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/020_support_role.sql && psql -h postgres -p 5432 -U postgres -d crm_db -f /migrations/022_staff_onboarding.sql"
+      ]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # ── Expiry sweep (one-shot, on demand) ──────────────────────
+  # Soft-expires unverified accounts past the 7-day window. The backend also
+  # runs this in-process daily; use this profile to drive it from an external
+  # scheduler instead (set EXPIRY_CRON_DISABLED=true on the backend then):
+  #   docker compose run --rm expire
+  expire:
+    profiles: ["expire"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: velox_expire
+    environment:
+      DB_HOST:     postgres
+      DB_SSL:     "false"   # the compose postgres has no SSL
+      DB_PORT:     5432
+      DB_NAME:     crm_db
+      DB_USER:     postgres
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      S3_BUCKET:   ${S3_BUCKET:-}
+      AWS_REGION:  ${AWS_REGION:-us-east-1}
+      S3_PREFIX:   ${S3_PREFIX:-}
+      AWS_ACCESS_KEY_ID:     ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      SMTP_HOST:   ${SMTP_HOST:-}
+      EXPIRY_PURGE_FILES: ${EXPIRY_PURGE_FILES:-false}
+    command: ["node", "src/jobs/runExpiry.js"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  # ── Frontend (React + nginx) ────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        # Backend API URL baked into the Vite bundle at build time
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:5001/api}
+    container_name: velox_frontend
+    restart: unless-stopped
+    ports:
+      - "3001:80"
+    depends_on:
+      - backend
+
+# ── Named Volumes ───────────────────────────────────────────
+volumes:
+  postgres_data:
+    name: velox_postgres_data
+  uploads_data:
+    name: velox_uploads_data
